@@ -1,254 +1,89 @@
-name: Portfolio CI/CD
+name: Portfolio CI
 
 on:
   push:
     branches:
       - main
-
   workflow_dispatch:
 
 concurrency:
-  group: portfolio-production
+  group: portfolio-ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
+env:
+  IMAGE_REPOSITORY: vigneshsivasubramaniyan/vignesh-portfolio
+  IMAGE_TAG: v${{ github.run_number }}
+
 jobs:
-
-  build-test-deploy:
-
-    name: Build, Test & Deploy
-
-    runs-on:
-      - self-hosted
-      - windows
-      - x64
-
-    permissions:
-      contents: read
-
-    env:
-      IMAGE_NAME: vignesh-portfolio
-      VERSION: v${{ github.run_number }}
-      CONTAINER_NAME: vignesh-portfolio
-      TEST_CONTAINER_NAME: vignesh-portfolio-test
-      TEST_PORT: 18080
-      PRODUCTION_PORT: 8085
+  build-test-publish:
+    name: Build, test, and publish
+    runs-on: ubuntu-latest
 
     steps:
-
-      # ------------------------------------------------
-      # 1. Checkout
-      # ------------------------------------------------
-
-      - name: Checkout repository
+      - name: Check out repository
         uses: actions/checkout@v4
 
-      # ------------------------------------------------
-      # 2. Show environment
-      # ------------------------------------------------
-
-      - name: Verify Docker
-        shell: powershell
+      - name: Validate required project files
         run: |
-          docker version
-          docker info
-
-      # ------------------------------------------------
-      # 3. Validate required files
-      # ------------------------------------------------
-
-      - name: Validate project structure
-        shell: powershell
-        run: |
-          $requiredFiles = @(
-            "index.html",
-            "Dockerfile",
-            "nginx.conf",
-            "assets/css/style.css",
-            "assets/js/data.js",
-            "assets/js/main.js",
-            "assets/js/chat-widget.js"
-          )
-
-          foreach ($file in $requiredFiles) {
-            if (-not (Test-Path $file)) {
-              throw "Required file missing: $file"
-            }
-
-            Write-Host "Found: $file"
-          }
-
-      # ------------------------------------------------
-      # 4. Build Docker image
-      # ------------------------------------------------
+          test -f index.html
+          test -f Dockerfile
+          test -f nginx.conf
+          test -f assets/css/style.css
+          test -f assets/js/data.js
+          test -f assets/js/main.js
+          test -f assets/js/chat-widget.js
 
       - name: Build Docker image
-        shell: powershell
         run: |
-          Write-Host "Building image..."
-          Write-Host "Image: ${env:IMAGE_NAME}"
-          Write-Host "Version: ${env:VERSION}"
-
-          docker build `
-            --pull `
-            -t "${env:IMAGE_NAME}:${env:VERSION}" `
-            -t "${env:IMAGE_NAME}:latest" `
+          docker build --pull \
+            --tag "$IMAGE_REPOSITORY:$IMAGE_TAG" \
+            --tag "$IMAGE_REPOSITORY:latest" \
+            --tag "$IMAGE_REPOSITORY:$GITHUB_SHA" \
             .
 
-      # ------------------------------------------------
-      # 5. Validate nginx configuration
-      # ------------------------------------------------
-
       - name: Validate Nginx configuration
-        shell: powershell
+        run: docker run --rm "$IMAGE_REPOSITORY:$IMAGE_TAG" nginx -t
+
+      - name: Start test container
         run: |
-          docker run --rm `
-            "${env:IMAGE_NAME}:${env:VERSION}" `
-            nginx -t
+          docker run --detach \
+            --name portfolio-smoke-test \
+            --publish 127.0.0.1:18080:80 \
+            "$IMAGE_REPOSITORY:$IMAGE_TAG"
 
-      # ------------------------------------------------
-      # 6. Start temporary test container
-      # ------------------------------------------------
-
-      # name: Start test container
-      # shell: powershell
-      #  run: |
-      #    docker rm -f "${env:TEST_CONTAINER_NAME}" 2>$null
-
-       #   docker run -d `
-       #     --name "${env:TEST_CONTAINER_NAME}" `
-       #     -p "127.0.0.1:${env:TEST_PORT}:80" `
-       #     "${env:IMAGE_NAME}:${env:VERSION}"
-
-      # ------------------------------------------------
-      # 7. Wait for container
-      # ------------------------------------------------
-
-     # - name: Wait for test container
-      #  shell: powershell
-      #  run: |
-      #    $maxAttempts = 20
-
-      #    for ($i = 1; $i -le $maxAttempts; $i++) {
-
-       #     try {
-        #      $response = Invoke-WebRequest `
-          #      -Uri "http://127.0.0.1:${env:TEST_PORT}/" `
-        #        -UseBasicParsing `
-        #        -TimeoutSec 3
-
-        #      if ($response.StatusCode -eq 200) {
-        #        Write-Host "Portfolio is responding"
-        #       exit 0
-        #      }
-        #    }
-         #   catch {
-        #      Write-Host "Waiting for Nginx... attempt $i/$maxAttempts"
-        #    }
-
-        #    Start-Sleep -Seconds 2
-        #  }
-
-        #  docker logs "${env:TEST_CONTAINER_NAME}"
-
-        #  throw "Test container did not become healthy"
-
-      # ------------------------------------------------
-      # 8. Smoke test
-      # ------------------------------------------------
-
-      #- name: Run smoke tests
-      #  shell: powershell
-      #  run: |
-      #    .\tests\smoke-test.ps1 `
-       #     -Url "http://127.0.0.1:${env:TEST_PORT}"
-
-      # ------------------------------------------------
-      # 9. Cleanup test container
-      # ------------------------------------------------
-
-      #- name: Remove test container
-      #  if: always()
-      #  shell: powershell
-      #  run: |
-      #    docker rm -f "${env:TEST_CONTAINER_NAME}" 2>$null
-
-      # ------------------------------------------------
-      # 10. Deploy
-      # ------------------------------------------------
-
-      - name: Deploy portfolio
-        shell: powershell
+      - name: Smoke test website
         run: |
-          if (docker ps -aq -f "name=${env:CONTAINER_NAME}") {
-            Write-Host "Existing portfolio container found. Stopping and removing..."
-            docker rm -f "${env:CONTAINER_NAME}" 2>$null
-          }
-          else {
-            Write-Host "No existing portfolio container found. Proceeding with deployment..."
-          }
+          curl --fail --silent --show-error \
+            --retry 10 --retry-delay 2 --retry-connrefused --max-time 5 \
+            http://127.0.0.1:18080/ \
+            --output /tmp/portfolio.html
+          grep -qi '<title>Vigneshwaran Sivasubramaniyan' /tmp/portfolio.html
+          curl --fail --silent --show-error \
+            http://127.0.0.1:18080/assets/css/style.css --output /dev/null
+          curl --fail --silent --show-error \
+            http://127.0.0.1:18080/assets/js/main.js --output /dev/null
+          curl --fail --silent --show-error \
+            --dump-header /tmp/portfolio-headers.txt --output /dev/null \
+            http://127.0.0.1:18080/
+          grep -qi '^X-Content-Type-Options: nosniff' /tmp/portfolio-headers.txt
 
-          Write-Host "Starting new portfolio container..."
+      - name: Stop test container
+        if: always()
+        run: docker rm --force portfolio-smoke-test || true
 
-          docker run -d `
-            --name "${env:CONTAINER_NAME}" `
-            --restart unless-stopped `
-            -p "127.0.0.1:${env:PRODUCTION_PORT}:80" `
-            "${env:IMAGE_NAME}:${env:VERSION}"
+      - name: Log in to Docker Hub
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-           if ($LASTEXITCODE -ne 0) {
-               throw "Failed to start portfolio container."
-           }
-           Write-Host "Portfolio started successfully."
-           Write-Host "Version: ${env:VERSION}"
-           Write-Host "Host port: ${env:PRODUCTION_PORT}"
-           Write-Host "Container port: 80"
-
-      # ------------------------------------------------
-      # 11. Verify production deployment
-      # ------------------------------------------------
-
-      - name: Verify production deployment
-        shell: powershell
+      - name: Push Docker image
+        if: github.ref == 'refs/heads/main'
         run: |
-          $maxAttempts = 15
-
-          for ($i = 1; $i -le $maxAttempts; $i++) {
-
-            try {
-              $response = Invoke-WebRequest `
-                -Uri "http://127.0.0.1:${env:PRODUCTION_PORT}/" `
-                -UseBasicParsing `
-                -TimeoutSec 3
-
-              if ($response.StatusCode -eq 200) {
-                Write-Host "Production deployment successful"
-                exit 0
-              }
-            }
-            catch {
-              Write-Host "Waiting for production container... $i/$maxAttempts"
-            }
-
-            Start-Sleep -Seconds 2
-          }
-
-          docker logs "${env:CONTAINER_NAME}"
-
-          throw "Production deployment verification failed"
-
-      # ------------------------------------------------
-      # 12. Show container
-      # ------------------------------------------------
-
-      - name: Deployment summary
-        shell: powershell
-        run: |
-          docker ps --filter "name=${env:CONTAINER_NAME}"
-
-          Write-Host ""
-          Write-Host "======================================"
-          Write-Host " Portfolio deployment successful"
-          Write-Host " Commit: ${env:VERSION}"
-          Write-Host " Container: ${env:CONTAINER_NAME}"
-          Write-Host " Port: ${env:PRODUCTION_PORT}"
-          Write-Host "======================================"
+          docker push "$IMAGE_REPOSITORY:$IMAGE_TAG"
+          docker push "$IMAGE_REPOSITORY:$GITHUB_SHA"
+          docker push "$IMAGE_REPOSITORY:latest"
